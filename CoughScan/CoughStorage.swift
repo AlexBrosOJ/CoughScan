@@ -77,40 +77,48 @@ final class CoughStorage: ObservableObject {
     }
     
     func getPeriodStats(startDateCode: Int, endDateCode: Int) -> PeriodStatistics {
-        let filtered = allStats.values
-            .filter { $0.dateCode >= startDateCode && $0.dateCode <= endDateCode && $0.hasData }
-            .sorted { $0.dateCode > $1.dateCode }
-        
-        guard !filtered.isEmpty else {
-            return PeriodStatistics(
-                startDate: Self.dateCodeToString(startDateCode),
-                endDate: Self.dateCodeToString(endDateCode),
-                totalRecordings: 0, totalCoughs: 0, totalMonitoringSeconds: 0,
-                avgProbability: 0, hourlyCoughs: [:], dailyStats: []
-            )
+        let days = allStats.values.filter {
+            $0.dateCode >= startDateCode && $0.dateCode <= endDateCode && $0.hasData
         }
-        
+        return summarize(days) ?? PeriodStatistics(
+            startDate: Self.dateCodeToString(startDateCode),
+            endDate: Self.dateCodeToString(endDateCode),
+            totalRecordings: 0, totalCoughs: 0, totalMonitoringSeconds: 0,
+            avgProbability: 0, hourlyCoughs: [:], dailyStats: []
+        )
+    }
+
+    var hasHistory: Bool { allStats.values.contains(where: \.hasData) }
+
+    func getAllPeriodStats() -> PeriodStatistics? {
+        summarize(allStats.values.filter(\.hasData))
+    }
+
+    private func summarize(_ days: [DailyStatistics]) -> PeriodStatistics? {
+        let sorted = days.sorted { $0.dateCode > $1.dateCode }
+        guard let earliest = sorted.last, let latest = sorted.first else { return nil }
+
         var hourly: [Int: Int] = [:]
         var totalMon = 0
-        for day in filtered {
+        for day in sorted {
             for (h, c) in day.hourlyCoughs.enumerated() {
                 hourly[h, default: 0] += c
             }
             totalMon += day.monitoringSeconds
         }
-        
-        let coughs = filtered.reduce(0) { $0 + $1.totalCoughs }
-        let probabilitySum = filtered.reduce(0.0) { $0 + $1.coughProbabilitySum }
-        
+
+        let coughs = sorted.reduce(0) { $0 + $1.totalCoughs }
+        let probabilitySum = sorted.reduce(0.0) { $0 + $1.coughProbabilitySum }
+
         return PeriodStatistics(
-            startDate: filtered.last!.dateString,
-            endDate: filtered.first!.dateString,
-            totalRecordings: filtered.reduce(0) { $0 + $1.totalRecordings },
-            totalCoughs: filtered.reduce(0) { $0 + $1.totalCoughs },
+            startDate: earliest.dateString,
+            endDate: latest.dateString,
+            totalRecordings: sorted.reduce(0) { $0 + $1.totalRecordings },
+            totalCoughs: coughs,
             totalMonitoringSeconds: totalMon,
             avgProbability: coughs > 0 ? probabilitySum / Double(coughs) : 0,
             hourlyCoughs: hourly,
-            dailyStats: filtered
+            dailyStats: sorted
         )
     }
     

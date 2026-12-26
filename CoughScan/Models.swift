@@ -56,6 +56,7 @@ nonisolated struct PendingFileInfo: Codable {
     var retryCount: Int = 0
     var retryAfter: Date?
     var rejectedHTTPStatus: Int?
+    var retryOn: UploadRetryEvent?
 }
 
 nonisolated struct DailyStatistics: Codable {

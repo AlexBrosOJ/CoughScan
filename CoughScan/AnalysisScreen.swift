@@ -12,8 +12,11 @@ enum AnalysisPeriod: Int, CaseIterable, Identifiable {
 struct AnalysisScreen: View {
     @State private var period: AnalysisPeriod = .week
     @State private var periodStats: PeriodStatistics?
+    @State private var hasReportHistory = false
     @State private var exportError: String?
     @State private var showingExportFormats = false
+
+    private enum ExportFormat { case excel, excelAllDays, csv }
 
     private let columns = [GridItem(.flexible(), spacing: DS.Spacing.s),
                            GridItem(.flexible(), spacing: DS.Spacing.s)]
@@ -32,7 +35,9 @@ struct AnalysisScreen: View {
                     } else {
                         EmptyCardState(systemImage: "chart.bar.xaxis",
                                        title: "Пока нет данных",
-                                       message: "Запустите мониторинг — здесь появятся графики и тренды за выбранный период.")
+                                       message: hasReportHistory
+                                        ? "За выбранный период данных нет. Старые записи доступны в экспорте за весь период."
+                                        : "Запустите мониторинг — здесь появятся графики и тренды за выбранный период.")
                             .card()
                     }
                 }
@@ -44,7 +49,7 @@ struct AnalysisScreen: View {
             .screenBackground()
             .navigationTitle("Анализ")
             .toolbar {
-                if let s = periodStats, !s.dailyStats.isEmpty {
+                if hasReportHistory {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { showingExportFormats = true } label: {
                             Image(systemName: "square.and.arrow.up")
@@ -57,8 +62,11 @@ struct AnalysisScreen: View {
             .onChange(of: period) { refreshStats() }
             .onReceive(NotificationCenter.default.publisher(for: CoughStorage.didChange)) { _ in refreshStats() }
             .confirmationDialog("Формат отчёта", isPresented: $showingExportFormats, titleVisibility: .visible) {
-                Button("Excel (.xlsx)") { exportReport(excel: true) }
-                Button("CSV (.csv)") { exportReport(excel: false) }
+                if let stats = periodStats, !stats.dailyStats.isEmpty {
+                    Button("Excel за \(period.title)") { exportReport(.excel) }
+                    Button("CSV за \(period.title)") { exportReport(.csv) }
+                }
+                Button("Excel за весь период") { exportReport(.excelAllDays) }
             }
             .alert("Не удалось экспортировать", isPresented: Binding(
                 get: { exportError != nil }, set: { if !$0 { exportError = nil } })) {
@@ -151,15 +159,20 @@ struct AnalysisScreen: View {
 
     private func refreshStats() {
         let start = Calendar.current.date(byAdding: .day, value: -(period.rawValue - 1), to: Date()) ?? Date()
-        let stats = CoughStorage.shared.getPeriodStats(
+        let storage = CoughStorage.shared
+        let stats = storage.getPeriodStats(
             startDateCode: CoughStorage.dateCode(from: Int64(start.timeIntervalSince1970 * 1000)),
             endDateCode: CoughStorage.currentDateCode())
+        hasReportHistory = !stats.dailyStats.isEmpty || storage.hasHistory
         withAnimation(.smooth) { periodStats = stats }
     }
 
-    private func exportReport(excel: Bool) {
-        guard let stats = periodStats else { return }
-        let patient = CoughStorage.shared.patientInfo
+    private func exportReport(_ format: ExportFormat) {
+        let storage = CoughStorage.shared
+        let report = format == .excelAllDays ? storage.getAllPeriodStats() : periodStats
+        guard let stats = report, !stats.dailyStats.isEmpty else { return }
+        let patient = storage.patientInfo
+        let excel = format != .csv
         let ext = excel ? "xlsx" : "csv"
         let fileName = "Кашель_\(UUID().uuidString).\(ext)"
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)

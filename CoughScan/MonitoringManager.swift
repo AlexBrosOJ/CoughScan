@@ -16,7 +16,10 @@ final class MonitoringManager: ObservableObject {
     @Published var lastResult: UploadResponse?
     @Published var errorMessage: String?
     @Published private(set) var uploadError: String?
+    @Published private(set) var uploadErrorAt: Date?
     @Published private(set) var lastUploadAt: Date?
+    @Published private(set) var nextUploadAttemptAt: Date?
+    @Published private(set) var isUploading = false
     @Published private(set) var rejectedQueueSize = 0
     @Published private(set) var rejectedHTTPStatus: Int?
 
@@ -28,19 +31,29 @@ final class MonitoringManager: ObservableObject {
     private var saveTimer: Timer?
     private var retryTimer: Timer?
     private var uploadRetryAfter: Date?
-    private var retryOnNetworkRecovery = false
+    private var serverRequestedRetryAfter: Date?
+    private var uploadRetryEvent: UploadRetryEvent?
+    private var lastFailedPath: String?
+    private var lastAttemptedPath: String?
     private var sessionStart: Date?
     private var previousMonitoringTime = 0
     private var lastMonitoringSave = Date()
-    private var task: URLSessionDataTask?
-    private var generation = UUID()
+    private struct ActiveUpload {
+        let id: UUID
+        let file: PendingFileInfo
+        let task: URLSessionDataTask
+        let deadline: ContinuousClock.Instant
+    }
+    private var activeUpload: ActiveUpload?
+    private var uploadWatchdog: Task<Void, Never>?
+    private static let uploadTimeoutSeconds = 45
     private var audioGeneration = UUID()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundTaskToken: UUID?
     private let uploadSession: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 45
+        configuration.timeoutIntervalForResource = TimeInterval(MonitoringManager.uploadTimeoutSeconds)
         return URLSession(configuration: configuration)
     }()
     private let networkMonitor = NWPathMonitor()
@@ -54,12 +67,9 @@ final class MonitoringManager: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 let available = path.status == .satisfied
-                if available && !self.hasInternet && self.retryOnNetworkRecovery {
-                    self.uploadRetryAfter = nil
-                    self.retryOnNetworkRecovery = false
-                }
                 self.hasInternet = available
-                self.processQueue()
+                if available { self.wakeUploads(.network) }
+                else { self.processQueue() }
             }
         }
         networkMonitor.start(queue: networkQueue)
@@ -67,9 +77,17 @@ final class MonitoringManager: ObservableObject {
                      UIApplication.protectedDataDidBecomeAvailableNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 DispatchQueue.main.async {
-                    self?.processQueue()
-                    if name == UIApplication.didBecomeActiveNotification {
-                        self?.resumeAfterInterruption()
+                    guard let self else { return }
+                    switch name {
+                    case UIApplication.didBecomeActiveNotification:
+                        self.endBackgroundTask()
+                        self.wakeUploads(.foreground)
+                        self.resumeAfterInterruption()
+                    case UIApplication.protectedDataDidBecomeAvailableNotification:
+                        self.wakeUploads(.fileAccess)
+                    default:
+                        self.beginBackgroundUploadCompletion()
+                        self.processQueue()
                     }
                 }
             })
@@ -154,6 +172,7 @@ final class MonitoringManager: ObservableObject {
             }
             engine.prepare()
             try engine.start()
+            endBackgroundTask()
             isPaused = false
             isMonitoring = true
             let now = Date()
@@ -209,6 +228,7 @@ final class MonitoringManager: ObservableObject {
         monitoringTime = previousMonitoringTime
         isMonitoring = false
         sessionStart = nil
+        beginBackgroundUploadCompletion()
         stopAudio(deactivate: deactivate)
         enqueueClosedChunk()
         saveElapsedMonitoring(until: endedAt)
@@ -252,12 +272,11 @@ final class MonitoringManager: ObservableObject {
     }
 
     func clearAllData() {
-        // Invalidate callbacks before stopping or deleting anything.
-        generation = UUID()
-        task?.cancel(); task = nil
-        retryTimer?.invalidate(); retryTimer = nil
+        cancelActiveUpload()
+        scheduleUploadRetry(at: nil)
         uploadRetryAfter = nil
-        retryOnNetworkRecovery = false
+        uploadRetryEvent = nil
+        serverRequestedRetryAfter = nil
         isPaused = false
         if isMonitoring {
             stopAudio()
@@ -270,7 +289,9 @@ final class MonitoringManager: ObservableObject {
         updateQueueCounts([])
         filesSent = 0; monitoringTime = 0
         lastResult = nil; errorMessage = nil
-        uploadError = nil; lastUploadAt = nil
+        uploadError = nil; uploadErrorAt = nil; lastUploadAt = nil
+        lastFailedPath = nil
+        lastAttemptedPath = nil
     }
 
     private func recoverChunks() {
@@ -278,7 +299,8 @@ final class MonitoringManager: ObservableObject {
         var queue = CoughStorage.shared.pendingQueue.map { item -> PendingFileInfo in
             let url = dir.appendingPathComponent(URL(fileURLWithPath: item.filePath).lastPathComponent)
             return PendingFileInfo(filePath: url.path, timestamp: item.timestamp, retryCount: item.retryCount,
-                                   retryAfter: item.retryAfter, rejectedHTTPStatus: item.rejectedHTTPStatus)
+                                   retryAfter: item.retryAfter, rejectedHTTPStatus: item.rejectedHTTPStatus,
+                                   retryOn: item.retryOn)
         }
         let known = Set(queue.map { URL(fileURLWithPath: $0.filePath).lastPathComponent })
         for url in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
@@ -303,77 +325,122 @@ final class MonitoringManager: ObservableObject {
         }
     }
 
-    func retryRejectedUploads() {
-        var queue = CoughStorage.shared.pendingQueue
-        for index in queue.indices where queue[index].rejectedHTTPStatus != nil {
-            queue[index].rejectedHTTPStatus = nil
-            queue[index].retryCount = 0
-            queue[index].retryAfter = nil
+    func retryUploads() {
+        wakeUploads(.manual)
+    }
+
+    private func wakeUploads(_ event: UploadRetryEvent) {
+        if event == .manual || uploadRetryEvent == event ||
+            (event == .foreground && uploadRetryEvent == .network) {
+            uploadRetryAfter = serverRequestedRetryAfter
+            uploadRetryEvent = nil
         }
-        CoughStorage.shared.pendingQueue = queue
-        updateQueueCounts(queue)
+
+        var queue = CoughStorage.shared.pendingQueue
+        var changed = false
+        for index in queue.indices {
+            if queue[index].prepareForRetry(event) { changed = true }
+        }
+        if changed {
+            CoughStorage.shared.pendingQueue = queue
+            updateQueueCounts(queue)
+        }
         processQueue()
     }
 
     private func processQueue() {
-        guard task == nil else { return }
-        guard UserDefaults.standard.bool(forKey: "audio_upload_consent"), hasInternet else {
-            retryTimer?.invalidate(); retryTimer = nil
+        if let upload = activeUpload {
+            if ContinuousClock.now >= upload.deadline {
+                abortUpload(id: upload.id, failure: .deadlineExceeded(Self.uploadTimeoutSeconds))
+            }
+            return
+        }
+
+        let canRun = UIApplication.shared.applicationState != .background || isMonitoring || backgroundTask != .invalid
+        guard UserDefaults.standard.bool(forKey: "audio_upload_consent"), hasInternet, canRun else {
+            scheduleUploadRetry(at: nil)
             endBackgroundTask()
             return
         }
-        let queue = CoughStorage.shared.pendingQueue
-        let now = Date()
-        let selection = PendingFileInfo.nextUpload(in: queue, at: now, serverRetryAfter: uploadRetryAfter)
+
+        let selection = PendingFileInfo.nextUpload(in: CoughStorage.shared.pendingQueue,
+                                                   at: Date(), serverRetryAfter: uploadRetryAfter,
+                                                   preferOtherThan: lastAttemptedPath)
+        scheduleUploadRetry(at: selection.retryAt)
         guard let item = selection.item else {
-            endBackgroundTask()
-            scheduleUploadRetry(at: selection.retryAt)
+            if selection.retryAt == nil { endBackgroundTask() }
             return
         }
-        scheduleUploadRetry(at: nil)
+        lastAttemptedPath = item.filePath
 
         let request: URLRequest
         do {
             request = try makeRequest(item)
         } catch {
-            if let cocoa = error as? CocoaError, cocoa.code == .fileReadNoSuchFile,
-               UIApplication.shared.isProtectedDataAvailable {
-                let remaining = queue.filter { $0.filePath != item.filePath }
-                CoughStorage.shared.pendingQueue = remaining
-                updateQueueCounts(remaining)
-                uploadError = "Файл записи не найден на устройстве."
-                DispatchQueue.main.async { [weak self] in self?.processQueue() }
-            } else {
-                handleUpload(.failure(.localRead), item: item)
-            }
+            let failure = (error as? UploadFailure) ?? .localRead(error as NSError)
+            handleUpload(.failure(failure), item: item)
             return
         }
 
-        if backgroundTask == .invalid {
-            let token = UUID()
-            backgroundTaskToken = token
-            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "UploadQueue") { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self, self.backgroundTaskToken == token else { return }
-                    self.task?.cancel()
-                    self.endBackgroundTask()
-                }
-            }
-        }
-        let currentGeneration = generation
-        task = uploadSession.dataTask(with: request) { [weak self] data, response, error in
+        let id = UUID()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(Self.uploadTimeoutSeconds))
+        let task = uploadSession.dataTask(with: request) { [weak self] data, response, error in
             let result = UploadResponse.uploadResult(data: data, response: response, error: error)
             DispatchQueue.main.async {
-                guard let self, self.generation == currentGeneration else { return }
-                self.task = nil
-                self.handleUpload(result, item: item)
+                guard let self, let upload = self.takeActiveUpload(id: id) else { return }
+                self.handleUpload(result, item: upload.file)
             }
         }
-        task?.resume()
+        activeUpload = ActiveUpload(id: id, file: item, task: task, deadline: deadline)
+        isUploading = true
+        uploadWatchdog = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) }
+            catch { return }
+            self?.abortUpload(id: id, failure: .deadlineExceeded(Self.uploadTimeoutSeconds))
+        }
+        task.resume()
+    }
+
+    private func takeActiveUpload(id: UUID) -> ActiveUpload? {
+        guard let upload = activeUpload, upload.id == id else { return nil }
+        activeUpload = nil
+        uploadWatchdog?.cancel()
+        uploadWatchdog = nil
+        isUploading = false
+        return upload
+    }
+
+    private func cancelActiveUpload() {
+        guard let id = activeUpload?.id else { return }
+        takeActiveUpload(id: id)?.task.cancel()
+    }
+
+    private func abortUpload(id: UUID, failure: UploadFailure) {
+        guard let upload = takeActiveUpload(id: id) else { return }
+        upload.task.cancel()
+        handleUpload(.failure(failure), item: upload.file)
+    }
+
+    private func beginBackgroundUploadCompletion() {
+        guard UIApplication.shared.applicationState == .background, !isMonitoring,
+              hasInternet, (activeUpload != nil || pendingQueueSize > 0),
+              backgroundTask == .invalid else { return }
+        let token = UUID()
+        backgroundTaskToken = token
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "UploadQueue") { [weak self] in
+            guard let self, self.backgroundTaskToken == token else { return }
+            self.endBackgroundTask()
+            if !self.isMonitoring, let id = self.activeUpload?.id {
+                self.abortUpload(id: id, failure: .backgroundExpired)
+            } else {
+                self.processQueue()
+            }
+        }
     }
 
     private func scheduleUploadRetry(at date: Date?) {
-        if let date, retryTimer?.fireDate == date { return }
+        if nextUploadAttemptAt != date { nextUploadAttemptAt = date }
+        if let date, retryTimer?.isValid == true, retryTimer?.fireDate == date { return }
         retryTimer?.invalidate()
         retryTimer = nil
         guard let date else { return }
@@ -402,22 +469,31 @@ final class MonitoringManager: ObservableObject {
             filesSent += 1
             lastResult = response
             lastUploadAt = Date()
-            uploadError = nil
+            if queue.isEmpty || lastFailedPath == item.filePath {
+                uploadError = nil
+                uploadErrorAt = nil
+                lastFailedPath = nil
+            }
             uploadRetryAfter = nil
-            retryOnNetworkRecovery = false
+            serverRequestedRetryAfter = nil
+            uploadRetryEvent = nil
         case .failure(let failure):
             let now = Date()
+            uploadError = failure.localizedDescription
+            uploadErrorAt = now
+            lastFailedPath = item.filePath
             if let rejection = failure.rejectedHTTPStatus {
                 queue[index].rejectedHTTPStatus = rejection
                 queue[index].retryAfter = nil
+                queue[index].retryOn = nil
             } else {
                 queue[index].retryCount = min(queue[index].retryCount + 1, 1000)
                 let delay = min(60.0, pow(2.0, Double(min(queue[index].retryCount, 6))))
                 queue[index].retryAfter = now.addingTimeInterval(delay)
+                queue[index].retryOn = failure.retryEvent
                 uploadRetryAfter = failure.serverRetryDate(now: now, itemDelay: delay)
-                if case .network = failure { retryOnNetworkRecovery = true }
-                else { retryOnNetworkRecovery = false }
-                uploadError = "Отправка отложена: \(failure.localizedDescription). Записи сохранены."
+                serverRequestedRetryAfter = failure.requestedRetryDelay.map { now.addingTimeInterval($0) }
+                uploadRetryEvent = failure.retryEvent
             }
         }
         CoughStorage.shared.pendingQueue = queue
@@ -430,7 +506,7 @@ final class MonitoringManager: ObservableObject {
         guard let endpoint = URL(string: Bundle.main.object(forInfoDictionaryKey: "CoughUploadURL") as? String
             ?? "http://alexbrosoj-yam-134b.twc1.net/upload"),
             ["http", "https"].contains(endpoint.scheme ?? ""), endpoint.host != nil else {
-            throw URLError(.badURL)
+            throw UploadFailure.invalidEndpoint
         }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"; request.timeoutInterval = 30

@@ -26,16 +26,18 @@ struct MonitoringScreen: View {
 
                     statusRow
                     if let error = monitoring.uploadError {
-                        InlineBanner(systemImage: "arrow.up.circle", text: error, tint: .metricAmber)
+                        let time = monitoring.uploadErrorAt.map { $0.formatted(date: .omitted, time: .standard) }
+                        InlineBanner(systemImage: "exclamationmark.arrow.circlepath",
+                                     text: "Последняя ошибка\(time.map { " в \($0)" } ?? ""): \(error)",
+                                     tint: .metricAmber)
                     }
                     if let code = monitoring.rejectedHTTPStatus {
-                        VStack(spacing: DS.Spacing.xs) {
-                            InlineBanner(systemImage: "tray.full", text:
-                                "Сервер отклонил файлов: \(monitoring.rejectedQueueSize). Последний код: HTTP \(code). Записи сохранены.",
-                                tint: .metricAmber)
-                            Button("Повторить отклонённые", action: monitoring.retryRejectedUploads)
-                                .font(.footnote.weight(.semibold))
-                        }
+                        InlineBanner(systemImage: "tray.full", text:
+                            "Сервер отклонил файлов: \(monitoring.rejectedQueueSize). HTTP \(code). Записи сохранены.",
+                            tint: .metricAmber)
+                    }
+                    if monitoring.pendingQueueSize + monitoring.rejectedQueueSize > 0 {
+                        uploadControls
                     }
                     todaySection
                     disclaimer
@@ -110,6 +112,24 @@ struct MonitoringScreen: View {
     }
 
     // MARK: Status
+
+    private var uploadControls: some View {
+        VStack(spacing: DS.Spacing.xs) {
+            if monitoring.isUploading {
+                Text("Идёт отправка")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if let retryAt = monitoring.nextUploadAttemptAt {
+                Text("Следующая попытка в \(retryAt.formatted(date: .omitted, time: .standard))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Button(action: monitoring.retryUploads) {
+                Label("Повторить отправку", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.secondary)
+        }
+    }
 
     private var statusRow: some View {
         ScrollView(.horizontal) {

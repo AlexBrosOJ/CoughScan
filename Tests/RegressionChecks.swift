@@ -21,6 +21,16 @@ import AVFoundation
         assert(stats.totalCoughs == 10 && stats.totalRecordings == 2)
         assert(abs(stats.avgProbability - 0.82) < 0.0001)
         assert(storage.getDailyStats(dateCode: 20261114).totalCoughs == 1)
+        let oldDate = Calendar.current.date(from: DateComponents(year: 2026, month: 4, day: 25, hour: 9))!
+        storage.saveCoughRecord(timestamp: Int64(oldDate.timeIntervalSince1970 * 1000),
+                                probability: 0.8, coughDetected: true, coughCount: 2)
+        let reopenedStorage = CoughStorage(defaults: defaults, documentsDirectory: directory)
+        let history = reopenedStorage.getAllPeriodStats()
+        assert(reopenedStorage.hasHistory)
+        assert(history?.startDate == "25.04.2026" && history?.endDate == "15.11.2026")
+        assert(history?.totalCoughs == 12 && history?.hourlyCoughs[9] == 2)
+        assert(history?.dailyStats.last?.hourlyRecordings[9] == 1)
+        assert(reopenedStorage.getPeriodStats(startDateCode: 20261101, endDateCode: 20261130).totalCoughs == 10)
         let valid = Data(#"{"probability":0.8,"cough_detected":true,"cough_count":3}"#.utf8)
         let decoded = try UploadResponse.decodeServerResponse(valid)
         assert(decoded.coughCount == 3)
@@ -37,6 +47,7 @@ import AVFoundation
         storage.clearAllData()
         assert(!FileManager.default.fileExists(atPath: file.path))
         assert(storage.pendingQueue.isEmpty && storage.patientInfo.isEmpty)
+        assert(!storage.hasHistory && storage.getAllPeriodStats() == nil)
         assert(storage.getTodayStats().totalRecordings == 0)
         let csv = stats.toCSV(patient: PatientInfo(lastName: "=A;B", notes: "строка\nдругая"))
         assert(csv.contains("\"'=A;B\"") && csv.contains("\"строка\nдругая\""))
@@ -55,24 +66,27 @@ import AVFoundation
         assert(audio.length == 4800 && audio.fileFormat.channelCount == 1)
         assert(writer.close() == nil)
         print("PASS: stereo WAV finalization;")
-        print("PASS: monitoring, weighted statistics, event dates, count, response validation, deletion, CSV")
+        print("PASS: monitoring, weighted statistics, event dates, old history, count, response validation, deletion, CSV")
     }
 
     static func checkUploadQueue() throws {
         let now = Date()
         let oldData = Data(#"{"filePath":"old.wav","timestamp":10,"retryCount":3}"#.utf8)
         var rejected = try JSONDecoder().decode(PendingFileInfo.self, from: oldData)
-        assert(rejected.retryAfter == nil && rejected.rejectedHTTPStatus == nil)
+        assert(rejected.retryAfter == nil && rejected.rejectedHTTPStatus == nil && rejected.retryOn == nil)
 
         let url = URL(string: "https://example.invalid/upload")!
         let status = HTTPURLResponse(url: url, statusCode: 422, httpVersion: nil, headerFields: nil)!
-        let refusal = UploadResponse.uploadResult(data: Data(), response: status, error: nil)
+        let refusedBody = Data(#"{"message":"Cannot decode audio"}"#.utf8)
+        let refusal = UploadResponse.uploadResult(data: refusedBody, response: status, error: nil)
         guard case .failure(let failure) = refusal, let code = failure.rejectedHTTPStatus else {
             fatalError("Expected rejection of the individual recording")
         }
+        assert(failure.localizedDescription == "HTTP 422 — Cannot decode audio")
         rejected.rejectedHTTPStatus = code
         var delayed = PendingFileInfo(filePath: "retry.wav", timestamp: 11)
         delayed.retryAfter = now.addingTimeInterval(10)
+        delayed.retryOn = .network
         let healthy = PendingFileInfo(filePath: "next.wav", timestamp: 12)
         let pending = [rejected, delayed, healthy]
         let restored = try JSONDecoder().decode([PendingFileInfo].self, from: JSONEncoder().encode(pending))
@@ -88,6 +102,28 @@ import AVFoundation
         }
         let wait = PendingFileInfo.nextUpload(in: pending, at: now, serverRetryAfter: retryAt)
         assert(wait.item == nil && wait.retryAt == now.addingTimeInterval(20))
-        print("PASS: old queue migration, persisted rejection, other files proceed, backoff and retry scheduling")
+
+        var recovered = restored[1]
+        let wokeOnNetwork = recovered.prepareForRetry(.network)
+        assert(wokeOnNetwork && recovered.retryAfter == nil && recovered.filePath == delayed.filePath)
+        let fair = PendingFileInfo.nextUpload(in: [recovered, healthy], at: now, serverRetryAfter: nil,
+                                              preferOtherThan: recovered.filePath)
+        assert(fair.item?.filePath == healthy.filePath)
+        let only = PendingFileInfo.nextUpload(in: [recovered], at: now, serverRetryAfter: nil,
+                                              preferOtherThan: recovered.filePath)
+        assert(only.item?.filePath == recovered.filePath)
+
+        var refused = restored[0]
+        let keptRejected = !refused.prepareForRetry(.foreground)
+        assert(keptRejected && refused.rejectedHTTPStatus == 422)
+        let manuallyRetried = refused.prepareForRetry(.manual)
+        assert(manuallyRetried && refused.rejectedHTTPStatus == nil && refused.retryCount == 0 &&
+               refused.filePath == rejected.filePath)
+
+        let transport = UploadResponse.uploadResult(data: nil, response: nil, error: URLError(.timedOut))
+        guard case .failure(let timeout) = transport else { fatalError("Expected a transport failure") }
+        assert(timeout.retryEvent == .network && timeout.localizedDescription.contains("NSURLErrorDomain -1001"))
+        assert(UploadFailure.backgroundExpired.retryEvent == .foreground)
+        print("PASS: old queue migration, retry on reconnect, manual retry, fairness, HTTP backoff and diagnostics")
     }
 }

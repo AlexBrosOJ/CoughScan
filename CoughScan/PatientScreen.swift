@@ -6,6 +6,7 @@ struct PatientScreen: View {
     @State private var savedPatient: PatientInfo = CoughStorage.shared.patientInfo
     @State private var saveTick = 0
     @State private var justSaved = false
+    @State private var showContribution = false
     @State private var showClearConfirm = false
     @FocusState private var focused: Field?
 
@@ -24,6 +25,21 @@ struct PatientScreen: View {
                     formCard
                     saveButton
                     privacyCard
+                    Button {
+                        focused = nil
+                        MonitoringManager.shared.stop()
+                        showContribution = true
+                    } label: {
+                        HStack {
+                            Label("Помочь улучшить CoughScan", systemImage: "waveform.badge.plus")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .card(padding: DS.Spacing.m)
+                    }
+                    .buttonStyle(.plain)
+                    .sheet(isPresented: $showContribution) { ContributionView() }
                     dangerZone
                     footer
                 }
@@ -162,9 +178,9 @@ struct PatientScreen: View {
         VStack(alignment: .leading, spacing: DS.Spacing.m) {
             Text("Конфиденциальность").font(.headline)
             PrivacyRow(icon: "iphone", tint: .brand,
-                       text: "ФИО и примечания хранятся локально и попадают только в CSV, который вы экспортируете сами.")
+                       text: "ФИО и примечания хранятся локально и попадают в отчёты Excel и CSV, которые вы экспортируете сами.")
             PrivacyRow(icon: "waveform", tint: .metricBlue,
-                       text: "На сервер отправляются только аудиофрагменты и модель устройства.")
+                       text: "При мониторинге на сервер отправляются аудиофрагменты и модель устройства. Записи для обучения отправляются отдельно, с вашего согласия.")
             PrivacyRow(icon: "stethoscope", tint: .metricAmber,
                        text: "CoughScan не ставит диагноз. Обсудите результаты с врачом.")
         }
