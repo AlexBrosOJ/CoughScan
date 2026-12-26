@@ -180,7 +180,7 @@ struct PatientScreen: View {
             PrivacyRow(icon: "iphone", tint: .brand,
                        text: "ФИО и примечания хранятся локально и попадают в отчёты Excel и CSV, которые вы экспортируете сами.")
             PrivacyRow(icon: "waveform", tint: .metricBlue,
-                       text: "При мониторинге на сервер отправляются аудиофрагменты и модель устройства. Записи для обучения отправляются отдельно, с вашего согласия.")
+                       text: "Мониторинг работает на iPhone без интернета. Записи для обучения отправляются отдельно, с вашего согласия.")
             PrivacyRow(icon: "stethoscope", tint: .metricAmber,
                        text: "CoughScan не ставит диагноз. Обсудите результаты с врачом.")
         }
@@ -196,7 +196,7 @@ struct PatientScreen: View {
             }
             .buttonStyle(.secondary(.cough))
 
-            Text("Удаляет статистику, очередь отправки и карточку пациента на устройстве. Данные на сервере не удаляются.")
+            Text("Удаляет статистику, очередь анализа и карточку пациента на устройстве. Данные на сервере не удаляются.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, DS.Spacing.xxs)
@@ -228,7 +228,7 @@ struct PatientScreen: View {
 
     private func clearAll() {
         MonitoringManager.shared.clearAllData()
-        UserDefaults.standard.set(false, forKey: "audio_upload_consent")
+        UserDefaults.standard.set(false, forKey: "local_analysis_consent")
         patient = PatientInfo()
         savedPatient = PatientInfo()
     }

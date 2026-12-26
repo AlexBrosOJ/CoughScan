@@ -155,7 +155,7 @@ private final class Contribution: ObservableObject {
         let key = "training_participant_v1"
         let participant = UserDefaults.standard.string(forKey: key) ?? UUID().uuidString
         UserDefaults.standard.set(participant, forKey: key)
-        guard let raw = Bundle.main.object(forInfoDictionaryKey: "CoughUploadURL") as? String,
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "ContributionURL") as? String,
               var endpoint = URLComponents(string: raw), endpoint.host != nil else {
             error = "Проверьте адрес сервера."
             return

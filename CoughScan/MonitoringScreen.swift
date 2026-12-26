@@ -7,8 +7,8 @@ struct MonitoringScreen: View {
     @ObservedObject private var monitoring = MonitoringManager.shared
     @State private var todayStats = CoughStorage.shared.getTodayStats()
     @State private var showPermissionAlert = false
-    @State private var showUploadConsent = false
-    @AppStorage("audio_upload_consent") private var uploadConsent = false
+    @State private var showLocalConsent = false
+    @AppStorage("local_analysis_consent") private var localConsent = false
 
     private let columns = [GridItem(.flexible(), spacing: DS.Spacing.s),
                            GridItem(.flexible(), spacing: DS.Spacing.s)]
@@ -25,19 +25,11 @@ struct MonitoringScreen: View {
                     }
 
                     statusRow
-                    if let error = monitoring.uploadError {
-                        let time = monitoring.uploadErrorAt.map { $0.formatted(date: .omitted, time: .standard) }
+                    if let error = monitoring.analysisError {
+                        let time = monitoring.analysisErrorAt.map { $0.formatted(date: .omitted, time: .standard) }
                         InlineBanner(systemImage: "exclamationmark.arrow.circlepath",
                                      text: "Последняя ошибка\(time.map { " в \($0)" } ?? ""): \(error)",
                                      tint: .metricAmber)
-                    }
-                    if let code = monitoring.rejectedHTTPStatus {
-                        InlineBanner(systemImage: "tray.full", text:
-                            "Сервер отклонил файлов: \(monitoring.rejectedQueueSize). HTTP \(code). Записи сохранены.",
-                            tint: .metricAmber)
-                    }
-                    if monitoring.pendingQueueSize + monitoring.rejectedQueueSize > 0 {
-                        uploadControls
                     }
                     todaySection
                     disclaimer
@@ -54,10 +46,10 @@ struct MonitoringScreen: View {
                 withAnimation(.snappy) { todayStats = CoughStorage.shared.getTodayStats() }
             }
             .onAppear { todayStats = CoughStorage.shared.getTodayStats() }
-            .sheet(isPresented: $showUploadConsent) {
-                UploadConsentSheet {
-                    uploadConsent = true
-                    showUploadConsent = false
+            .sheet(isPresented: $showLocalConsent) {
+                LocalConsentSheet {
+                    localConsent = true
+                    showLocalConsent = false
                     requestMicrophone()
                 }
             }
@@ -113,47 +105,26 @@ struct MonitoringScreen: View {
 
     // MARK: Status
 
-    private var uploadControls: some View {
-        VStack(spacing: DS.Spacing.xs) {
-            if monitoring.isUploading {
-                Text("Идёт отправка")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else if let retryAt = monitoring.nextUploadAttemptAt {
-                Text("Следующая попытка в \(retryAt.formatted(date: .omitted, time: .standard))")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            Button(action: monitoring.retryUploads) {
-                Label("Повторить отправку", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.secondary)
-        }
-    }
-
     private var statusRow: some View {
         ScrollView(.horizontal) {
             HStack(spacing: DS.Spacing.xs) {
-                if monitoring.hasInternet {
-                    StatusPill(text: "Сеть доступна", systemImage: "wifi", tint: .success)
-                } else {
-                    StatusPill(text: "Нет сети", systemImage: "wifi.slash", tint: .metricAmber)
+                if let last = monitoring.lastResult {
+                    let score = last.probability.formatted(.percent.precision(.fractionLength(1)).locale(.app))
+                    StatusPill(text: "Кашель \(score) · \(last.coughDetected ? "да" : "нет")",
+                               systemImage: last.coughDetected ? "lungs.fill" : "checkmark.circle.fill",
+                               tint: last.coughDetected ? .cough : .secondary)
+                        .monospacedDigit()
                 }
-
+                StatusPill(text: "На устройстве", systemImage: "iphone", tint: .success)
                 if monitoring.pendingQueueSize > 0 {
                     StatusPill(text: "В очереди: \(monitoring.pendingQueueSize)",
                                systemImage: "tray.full.fill", tint: .metricAmber)
-                } else if monitoring.rejectedQueueSize == 0 {
-                    StatusPill(text: "Всё отправлено", systemImage: "checkmark.icloud.fill", tint: .success)
+                } else {
+                    StatusPill(text: "Очередь пуста", systemImage: "checkmark.circle.fill", tint: .success)
                 }
 
-                if let last = monitoring.lastResult {
-                    StatusPill(text: last.coughDetected ? "Последний: кашель" : "Последний: без кашля",
-                               systemImage: last.coughDetected ? "lungs.fill" : "checkmark.circle.fill",
-                               tint: last.coughDetected ? .cough : .secondary)
-                }
-                if let sentAt = monitoring.lastUploadAt {
-                    StatusPill(text: "Отправлено в \(sentAt.formatted(date: .omitted, time: .standard))",
+                if let sentAt = monitoring.lastAnalysisAt {
+                    StatusPill(text: "Обработано в \(sentAt.formatted(date: .omitted, time: .standard))",
                                systemImage: "clock", tint: .secondary)
                 }
             }
@@ -162,7 +133,6 @@ struct MonitoringScreen: View {
         .scrollIndicators(.hidden)
         .padding(.horizontal, -DS.Spacing.m)
         .animation(.snappy, value: monitoring.pendingQueueSize)
-        .animation(.snappy, value: monitoring.hasInternet)
     }
 
     // MARK: Today
@@ -204,7 +174,7 @@ struct MonitoringScreen: View {
 
     private var disclaimer: some View {
         Label {
-            Text("Звук записывается и отправляется на сервер для распознавания кашля. Результаты не являются медицинским диагнозом.")
+            Text("Кашель распознаётся на iPhone без интернета. Результаты не являются медицинским диагнозом.")
         } icon: {
             Image(systemName: "info.circle")
         }
@@ -219,10 +189,10 @@ struct MonitoringScreen: View {
     private func toggleMonitoring() {
         if monitoring.isMonitoring || monitoring.isPaused {
             monitoring.stop()
-        } else if uploadConsent {
+        } else if localConsent {
             requestMicrophone()
         } else {
-            showUploadConsent = true
+            showLocalConsent = true
         }
     }
 
@@ -299,9 +269,9 @@ struct PressScaleStyle: ButtonStyle {
     }
 }
 
-// MARK: - Согласие на отправку аудио
+// MARK: - Согласие на локальный анализ
 
-struct UploadConsentSheet: View {
+struct LocalConsentSheet: View {
     let onAccept: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -311,7 +281,7 @@ struct UploadConsentSheet: View {
                 VStack(alignment: .leading, spacing: DS.Spacing.l) {
                     VStack(alignment: .leading, spacing: DS.Spacing.s) {
                         IconBadge(systemName: "waveform.badge.mic", tint: .brand, size: 56)
-                        Text("Отправка аудио")
+                        Text("Локальный анализ")
                             .font(.largeTitle.weight(.bold))
                         Text("Перед первым запуском ознакомьтесь, как обрабатывается звук.")
                             .font(.body)
@@ -324,14 +294,14 @@ struct UploadConsentSheet: View {
                                    title: "Запись окружения",
                                    text: "Во время мониторинга записывается окружающий звук, включая возможную речь.")
                         ConsentRow(icon: "network", tint: .metricAmber,
-                                   title: "Передача без шифрования",
-                                   text: "Аудио отправляется на alexbrosoj-yam-134b.twc1.net по HTTP без шифрования.")
+                                   title: "Без интернета",
+                                   text: "Звук мониторинга обрабатывается только на этом iPhone.")
                         ConsentRow(icon: "trash.fill", tint: .brand,
                                    title: "Локальные фрагменты",
-                                   text: "После успешного анализа локальные фрагменты удаляются; при ошибке остаются в очереди.")
+                                   text: "Звук мониторинга хранится в памяти до анализа. При завершении приложения необработанные фрагменты теряются.")
                         ConsentRow(icon: "server.rack", tint: .cough,
-                                   title: "Данные на сервере",
-                                   text: "Данные на сервере этой кнопкой не удаляются.")
+                                   title: "Помочь улучшить",
+                                   text: "Помочь улучшить этой кнопкой не удаляются.")
                     }
                 }
                 .padding(.horizontal, DS.Spacing.l)
